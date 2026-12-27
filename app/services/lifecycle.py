@@ -13,16 +13,19 @@ from sqlalchemy.orm import Session
 
 from app.core.errors import ApiError
 from app.core.ids import uid
-from app.models import AcademicBatch, FeeLedger, Student, StudentStatusHistory
+from app.models import AcademicBatch, Course, FeeLedger, Student, StudentStatusHistory, Teacher
 from app.models.enums import RECONCILE_EXEMPT_STATUSES
 from app.services.audit import ledger_label, log_audit, rupee
 from app.services.fees import (
     ZERO,
+    final_semester,
     generate_ledgers_for_semester,
     ledger_state,
+    reprice_semester_for_readmit,
     resolve_fee_structure,
     student_balance,
 )
+from app.services.reasons import reason_text, require_reason
 from app.services.sequences import next_application_no, next_roll_no
 
 # The six personal-data fields a working office cannot admit a student
@@ -61,8 +64,35 @@ def get_student(db: Session, student_id: str) -> Student:
     return student
 
 
+def _guard_duplicate_aadhaar(
+    db: Session, aadhaar_no: str, *, exclude_id: str | None = None
+) -> None:
+    """Block a second entry with the same Aadhaar — except a cancelled
+    admission, which releases the number so the same person can re-apply.
+    The partial unique index `uq_students_aadhaar` is the race backstop."""
+    stmt = select(Student).where(
+        Student.aadhaar_no == aadhaar_no,
+        Student.status != "admission_cancelled",
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(Student.id != exclude_id)
+    existing = db.execute(stmt.limit(1)).scalars().first()
+    if existing is not None:
+        raise ApiError(
+            f"Aadhaar already registered to {existing.name} "
+            f"({existing.roll_no or existing.application_no}).",
+            status_code=409,
+        )
+
+
+def _guard_teacher_exists(db: Session, teacher_id: str) -> None:
+    if db.get(Teacher, teacher_id) is None:
+        raise ApiError("Unknown teacher.", status_code=404)
+
+
 def admit_student(db: Session, data: dict) -> Student:
-    """Admit *provisionally*: an application number and the one-time admission fee.
+    """Admit *provisionally*: an application number and the admission fee,
+    charged as a semester-1 line.
 
     No roll number and no semester ladder yet — those are minted by
     `confirm_admission` once the student actually joins, so a no-show never burns
@@ -71,6 +101,8 @@ def admit_student(db: Session, data: dict) -> Student:
     batch = db.get(AcademicBatch, data["batch_id"])
     if batch is None:
         raise ApiError("Unknown batch.", status_code=404)
+    _guard_teacher_exists(db, data["ref_teacher_id"])
+    _guard_duplicate_aadhaar(db, data["aadhaar_no"])
 
     student = Student(
         id=uid(),
@@ -90,6 +122,8 @@ def admit_student(db: Session, data: dict) -> Student:
         address=data.get("address"),
         guardian_name=data.get("guardian_name"),
         guardian_phone=data.get("guardian_phone"),
+        aadhaar_no=data["aadhaar_no"],
+        ref_teacher_id=data["ref_teacher_id"],
     )
     db.add(student)
     db.flush()
@@ -102,7 +136,8 @@ def admit_student(db: Session, data: dict) -> Student:
                 student_id=student.id,
                 fee_structure_id=fs.id,
                 fee_type="admission",
-                semester_number=None,
+                # Charged into the semester the student is in (1 at admission).
+                semester_number=student.current_semester,
                 amount_due=fs.amount,
                 due_date=None,
             )
@@ -297,6 +332,119 @@ def graduate_students(db: Session, student_ids: list[str], actor_id: str) -> int
     return graduated
 
 
+def advance_students(
+    db: Session,
+    student_ids: list[str],
+    actor_id: str,
+    dues_overrides: dict[str, dict] | None = None,
+) -> dict:
+    """Promote or graduate each active student — whichever their course calls
+    for at their current semester — unless they owe money. Without a cleared
+    balance there's no No Due Certificate to promote or graduate on, so those
+    students are diverted into the normal dropout flow instead (the exit fee
+    is charged, same as a manual dropout; nothing is waived automatically).
+
+    Deliberately a separate entry point from `promote_students` /
+    `graduate_students`: those two stay exactly as they are (a graduate keeps
+    their dues rather than being reclassified — see `test_a_graduate_keeps_
+    their_dues`), because this dues-gated behaviour is a property of this
+    combined workflow, not of graduation or promotion themselves.
+
+    `dues_overrides` (student_id → {reason_id, note}) is the owner's deliberate
+    exception: a student named there who owes money is promoted anyway, the dues
+    carrying forward on their old lines. It never applies at the final semester
+    (graduating over unpaid dues stays a dropout) and the caller is responsible
+    for admin-only access. Every override is audited with the reason's label.
+    """
+    students = db.execute(
+        select(Student).where(Student.id.in_(student_ids))
+    ).scalars().all()
+
+    overrides: dict[str, str] = {}
+    for sid, o in (dues_overrides or {}).items():
+        reason = require_reason(db, o["reason_id"], "promotion_override")
+        overrides[sid] = reason_text(reason, o.get("note"))
+
+    promoted = graduated = dropped_out = promoted_with_dues = 0
+    for student in students:
+        if student.status != "active":
+            continue
+        batch = db.get(AcademicBatch, student.batch_id)
+        course = db.get(Course, batch.course_id) if batch is not None else None
+
+        balance = student_balance(db, student.id)
+        at_final = course is not None and student.current_semester >= final_semester(course)
+
+        if balance > ZERO and student.id in overrides and not at_final:
+            current = student.current_semester
+            student.current_semester = current + 1
+            db.flush()
+            generate_ledgers_for_semester(db, student, current + 1)
+            log_audit(
+                db,
+                action="promoted_with_dues",
+                actor_id=actor_id,
+                student_id=student.id,
+                amount=balance,
+                detail=(
+                    f"Promoted Sem {current} → Sem {current + 1} with {rupee(balance)} "
+                    f"pending — {overrides[student.id]}"
+                ),
+                ref=student.batch_id,
+            )
+            promoted_with_dues += 1
+            continue
+
+        if balance > ZERO:
+            initiate_dropout(
+                db,
+                student.id,
+                "No Due Certificate not issued — outstanding dues at promotion/graduation",
+                [],
+                actor_id,
+            )
+            dropped_out += 1
+            continue
+
+        if at_final:
+            _log_status(db, student.id, student.status, "graduated", "Completed the programme")
+            student.status = "graduated"
+            student.graduated_on = _today()
+            log_audit(
+                db,
+                action="graduated",
+                actor_id=actor_id,
+                student_id=student.id,
+                detail=f"Graduated from Sem {student.current_semester}",
+                ref=student.batch_id,
+            )
+            graduated += 1
+        else:
+            current = student.current_semester
+            nxt = current + 1
+            student.current_semester = nxt
+            db.flush()
+
+            generate_ledgers_for_semester(db, student, nxt)
+            log_audit(
+                db,
+                action="promoted",
+                actor_id=actor_id,
+                student_id=student.id,
+                detail=f"Promoted Sem {current} → Sem {nxt}",
+                ref=student.batch_id,
+            )
+            promoted += 1
+
+    db.flush()
+    return {
+        "promoted": promoted,
+        "graduated": graduated,
+        "dropped_out": dropped_out,
+        "promoted_with_dues": promoted_with_dues,
+    }
+
+
 def initiate_dropout(
     db: Session,
     student_id: str,
@@ -305,7 +453,8 @@ def initiate_dropout(
     actor_id: str,
 ) -> Student:
     """Status change + history + the operator's per-line decision on outstanding
-    fees + the one-time dropout_processing fee, then reconcile.
+    fees + the dropout_processing fee (charged into the current semester), then
+    reconcile.
 
     Ordering is load-bearing: the waivers are applied **before** the processing
     fee is raised, so the fee can never be caught up in a write-off. It is charged
@@ -377,7 +526,8 @@ def initiate_dropout(
                         student_id=student_id,
                         fee_structure_id=fs.id,
                         fee_type="dropout_processing",
-                        semester_number=None,
+                        # Lands on the semester they leave from.
+                        semester_number=student.current_semester,
                         amount_due=fs.amount,
                         due_date=None,
                     )
@@ -416,6 +566,63 @@ def reconcile_dropout_status(db: Session, student_id: str) -> Student:
     return student
 
 
+def readmit_student(
+    db: Session,
+    student_id: str,
+    new_batch_id: str,
+    semester_number: int,
+    reason_id: str,
+    note: str | None,
+    actor_id: str,
+) -> Student:
+    """Bring a fully-settled dropout back into the same course, in whatever
+    batch and semester the operator now places them.
+
+    Only `dropout_cleared` is eligible — a student who still owes money is not
+    reset back to `active` by this; that would let a debt quietly disappear
+    from the outstanding-dues reports. The roll number is reset to `None`
+    because it belongs to the batch they left, not the one they're rejoining;
+    `generate_roll_numbers` mints a fresh one for the new batch same as any
+    other student. The target semester's fee ladder accrues immediately,
+    mirroring `confirm_admission`/`promote_students` — repriced rather than
+    merely generated, because a student who left mid-semester already has
+    (waived) lines for it (`reprice_semester_for_readmit`).
+    """
+    student = get_student(db, student_id)
+    if student.status != "dropout_cleared":
+        raise ApiError("Only a dropout with no outstanding dues can be re-admitted.")
+    reason = reason_text(require_reason(db, reason_id, "readmit"), note)
+
+    old_batch = db.get(AcademicBatch, student.batch_id)
+    new_batch = db.get(AcademicBatch, new_batch_id)
+    if new_batch is None:
+        raise ApiError("Unknown batch.", status_code=404)
+    if old_batch is None or new_batch.course_id != old_batch.course_id:
+        raise ApiError("Re-admission must stay within the student's original course.")
+
+    course = db.get(Course, new_batch.course_id)
+    if course is not None and not (1 <= semester_number <= final_semester(course)):
+        raise ApiError(f"Semester must be between 1 and {final_semester(course)} for this course.")
+
+    _log_status(db, student_id, student.status, "active", reason)
+    log_audit(
+        db,
+        action="readmitted",
+        actor_id=actor_id,
+        student_id=student_id,
+        detail=f"Re-admitted into {new_batch.batch_name}, Sem {semester_number} — {reason}",
+        ref=new_batch_id,
+    )
+    student.status = "active"
+    student.batch_id = new_batch_id
+    student.current_semester = semester_number
+    student.roll_no = None
+    db.flush()
+
+    reprice_semester_for_readmit(db, student, semester_number, actor_id)
+    return student
+
+
 EDITABLE_DETAILS = (
     "name",
     "phone",
@@ -425,6 +632,8 @@ EDITABLE_DETAILS = (
     "address",
     "guardian_name",
     "guardian_phone",
+    "aadhaar_no",
+    "ref_teacher_id",
 )
 
 DETAIL_LABELS = {
@@ -436,6 +645,8 @@ DETAIL_LABELS = {
     "address": "Address",
     "guardian_name": "Guardian",
     "guardian_phone": "Guardian Phone",
+    "aadhaar_no": "Aadhaar",
+    "ref_teacher_id": "Reference Teacher",
 }
 
 
@@ -446,6 +657,15 @@ def update_student_details(
     move the student's batch, roll number, semester or status however it is
     called. An unchanged submit writes nothing."""
     student = get_student(db, student_id)
+
+    # The same integrity checks admission runs — the edit form is how legacy
+    # students (admitted before these fields existed) get backfilled.
+    new_aadhaar = patch.get("aadhaar_no")
+    if new_aadhaar is not None and new_aadhaar != student.aadhaar_no:
+        _guard_duplicate_aadhaar(db, new_aadhaar, exclude_id=student.id)
+    new_teacher = patch.get("ref_teacher_id")
+    if new_teacher is not None and new_teacher != student.ref_teacher_id:
+        _guard_teacher_exists(db, new_teacher)
 
     changed: list[str] = []
     for key in EDITABLE_DETAILS:

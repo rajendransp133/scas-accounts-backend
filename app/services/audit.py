@@ -22,6 +22,7 @@ FEE_TYPE_LABELS = {
     "hostel": "Hostel",
     "transport": "Transport",
     "dropout_processing": "Dropout Processing",
+    "misc": "Miscellaneous",
 }
 
 

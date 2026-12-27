@@ -32,6 +32,9 @@ class Student(ORMModel):
     address: str
     guardian_name: str
     guardian_phone: str
+    # Nullable only for students admitted before these fields existed.
+    aadhaar_no: str | None
+    ref_teacher_id: str | None
 
 
 class PersonalDetails(BaseModel):
@@ -46,6 +49,10 @@ class PersonalDetails(BaseModel):
     address: str | None = None
     guardian_name: str | None = None
     guardian_phone: str | None = None
+    # Nullable here so legacy students (admitted before these fields existed)
+    # can be backfilled via the edit form.
+    aadhaar_no: str | None = Field(default=None, pattern=r"^\d{12}$")
+    ref_teacher_id: str | None = None
 
 
 class AdmitRequest(BaseModel):
@@ -62,6 +69,8 @@ class AdmitRequest(BaseModel):
     address: str = Field(min_length=1)
     guardian_name: str = Field(min_length=1, max_length=120)
     guardian_phone: str = Field(min_length=1, max_length=32)
+    aadhaar_no: str = Field(pattern=r"^\d{12}$")
+    ref_teacher_id: str
 
 
 class ReasonRequest(BaseModel):
@@ -72,8 +81,33 @@ class BulkStudentsRequest(BaseModel):
     student_ids: list[str] = Field(min_length=1)
 
 
+class DuesOverride(BaseModel):
+    """The owner's decision to promote one student despite pending fees."""
+
+    student_id: str
+    reason_id: str
+    note: str | None = Field(default=None, max_length=300)
+
+
+class AdvanceRequest(BulkStudentsRequest):
+    dues_overrides: list[DuesOverride] = []
+
+
 class BulkResult(BaseModel):
     count: int
+
+
+class AdvanceResult(BaseModel):
+    """The outcome of a merged promote-or-graduate run: some students moved
+    up a semester, some graduated, and some — owing money and so ineligible
+    for a No Due Certificate — were diverted into a dropout instead."""
+
+    promoted: int
+    graduated: int
+    dropped_out: int
+    # Promoted over unpaid dues by the owner's override — counted apart from
+    # `promoted`, which is clean promotions only.
+    promoted_with_dues: int = 0
 
 
 class DropoutWaiver(BaseModel):
@@ -86,14 +120,61 @@ class DropoutRequest(BaseModel):
     waivers: list[DropoutWaiver] = []
 
 
+class ReadmitRequest(BaseModel):
+    new_batch_id: str
+    semester_number: int = Field(ge=1)
+    reason_id: str
+    note: str | None = Field(default=None, max_length=300)
+
+
+class TransferRequest(BaseModel):
+    target_batch_id: str
+    semester_number: int = Field(ge=1)
+    reason_id: str
+    note: str | None = Field(default=None, max_length=300)
+
+
+class TransferRow(BaseModel):
+    """One fee type in a course transfer: what was paid under the old course,
+    what the new course charges, and how the two reconcile."""
+
+    fee_type: str
+    label: str
+    old_due: Money
+    old_paid: Money
+    new_fee: Money
+    credit: Money  # paid under the old course, applied against new_fee
+    balance: Money  # still to pay on the new line
+    surplus: Money  # paid under the old course and not usable — to be refunded
+
+
+class TransferPreview(BaseModel):
+    from_semester: int
+    to_semester: int
+    to_course_name: str
+    to_batch_name: str
+    rows: list[TransferRow]
+    credit_applied: Money
+    new_charged: Money
+    surplus: Money
+
+
+class TransferResult(TransferPreview):
+    student: "Student"
+
+
 class LedgerRow(ORMModel):
     """A ledger line with its derived payment state. Status is computed from
     (amount_due − active receipts), never stored."""
 
     id: str
     student_id: str
-    fee_structure_id: str
+    # NULL on a misc-assignment line, which has no fee structure behind it.
+    fee_structure_id: str | None
+    misc_assignment_id: str | None = None
     fee_type: FeeType
+    # The misc purpose ("Library fine") on a misc-assignment line; None otherwise.
+    label: str | None = None
     semester_number: int | None
     amount_due: Money
     due_date: date | None
@@ -105,15 +186,25 @@ class LedgerRow(ORMModel):
 class MiscReceipt(ORMModel):
     id: str
     student_id: str
+    # The type's label as it read at collection time — a snapshot, never
+    # rewritten by a later label edit.
     fee_label: str
+    misc_fee_type_code: str | None = None
+    # The misc due this receipt settles; None for an ad-hoc misc receipt.
+    ledger_id: str | None = None
     amount: Money
     concession: Money
     receipt_no: str
     paid_on: datetime
     mode: PaymentMode
+    upi_txn_time: datetime | None = None
+    upi_payee_name: str | None = None
+    upi_txn_id: str | None = None
     status: str
     cancelled_reason: str | None = None
     cancelled_by: str | None = None
+    # A pending cancellation request exists for this receipt.
+    cancel_requested: bool = False
 
 
 class MiscReceiptRow(MiscReceipt):
@@ -157,6 +248,7 @@ class StudentListRow(Student):
     course_id: str
     batch_name: str
     balance: Money
+    ref_teacher_name: str | None
 
 
 class StudentDetail(BaseModel):
@@ -170,6 +262,7 @@ class StudentDetail(BaseModel):
     course_id: str
     dept_id: str
     batch_name: str
+    ref_teacher_name: str | None
     final_semester: int
     # The one-time exit fee, shown in the dropout modal — it is raised *after* the
     # waivers are applied, so it can never be waived.
@@ -182,7 +275,9 @@ class StudentDetail(BaseModel):
 
     receipts: list["GroupedReceipt"]
     misc_receipts: list[MiscReceipt]
-    misc_collected: Money  # kept apart from total_paid — a misc receipt has no ledger line
+    # Ad-hoc misc receipts only — they have no ledger line, so they stay apart
+    # from total_paid. Misc receipts that settle a misc due are inside total_paid.
+    misc_collected: Money
 
     status_history: list[StatusHistory]
     audit: list[AuditEntry]
@@ -192,6 +287,7 @@ class ReceiptLine(BaseModel):
     id: str
     ledger_id: str
     fee_type: FeeType
+    label: str | None = None
     semester_number: int | None
     amount_paid: Money
 
@@ -203,8 +299,14 @@ class GroupedReceipt(BaseModel):
     receipt_no: str
     paid_on: datetime
     mode: PaymentMode
+    upi_txn_time: datetime | None = None
+    upi_payee_name: str | None = None
+    upi_txn_id: str | None = None
     status: str
     cancelled_reason: str | None = None
+    # A pending cancellation request exists for this receipt — the tables show
+    # the state and accounts staff can't file a second request.
+    cancel_requested: bool = False
     student_id: str
     student_name: str
     student_ref: str

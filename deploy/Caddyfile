@@ -1,0 +1,15 @@
+# SITE_ADDRESS comes from deploy/.env:
+#   ":80"              -> plain HTTP on the server IP (no domain yet)
+#   "accounts.example.com" -> Caddy fetches and renews a free HTTPS certificate
+{$SITE_ADDRESS}
+
+encode gzip
+
+# The web app calls the API at /api/...; strip the prefix and forward.
+handle_path /api/* {
+	reverse_proxy backend:8000
+}
+
+handle {
+	reverse_proxy frontend:3000
+}

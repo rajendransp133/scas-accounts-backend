@@ -5,8 +5,8 @@ from fastapi.testclient import TestClient
 
 # --- fee types --------------------------------------------------------------
 
-def test_fee_types_are_seeded_with_the_eight_defaults(admin: TestClient):
-    codes = {t["code"] for t in admin.get("/fee-types").json()}
+def test_fee_types_are_seeded_with_the_nine_defaults(admin: TestClient):
+    codes = {t["code"] for t in admin.get("/fee-types").json()["items"]}
     assert codes == {
         "admission",
         "tuition",
@@ -16,11 +16,12 @@ def test_fee_types_are_seeded_with_the_eight_defaults(admin: TestClient):
         "hostel",
         "transport",
         "dropout_processing",
+        "misc",  # bulk misc assignments land on this one
     }
 
 
 def test_admission_and_dropout_processing_are_protected_and_one_time(admin: TestClient):
-    by_code = {t["code"]: t for t in admin.get("/fee-types").json()}
+    by_code = {t["code"]: t for t in admin.get("/fee-types").json()["items"]}
     assert by_code["admission"]["is_one_time"] is True
     assert by_code["admission"]["protected"] is True
     assert by_code["dropout_processing"]["is_one_time"] is True
@@ -45,6 +46,7 @@ def test_admin_can_add_a_new_fee_type(admin: TestClient):
         "label": "Sports Fee",
         "is_one_time": False,
         "protected": False,
+        "priceable": True,
     }
 
 
@@ -182,3 +184,29 @@ def test_a_course_rejects_a_level_outside_the_new_set(admin: TestClient):
         },
     )
     assert res.status_code == 422
+
+
+def test_the_fee_type_list_marks_misc_as_not_priceable(admin: TestClient):
+    """The fee grid offers only priceable types — a misc cell would fail the
+    whole bulk save, since misc dues are assigned, never priced."""
+    types = {t["code"]: t for t in admin.get("/fee-types").json()["items"]}
+    assert types["misc"]["priceable"] is False
+    assert types["admission"]["priceable"] is True
+    assert types["tuition"]["priceable"] is True
+
+
+def test_one_time_fees_save_through_the_bulk_grid(admin: TestClient, academics):
+    course_id = academics["course"]["id"]
+    res = admin.post(
+        "/fee-structures/bulk",
+        json={
+            "items": [
+                {"course_id": course_id, "applicable_batch_id": None, "semester_number": None,
+                 "fee_type": "admission", "amount": 2500},
+                {"course_id": course_id, "applicable_batch_id": None, "semester_number": None,
+                 "fee_type": "dropout_processing", "amount": 1000},
+            ]
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["created"] + res.json()["updated"] == 2

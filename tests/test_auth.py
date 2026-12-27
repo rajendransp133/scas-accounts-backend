@@ -92,7 +92,7 @@ def test_admin_reaches_owner_only_areas(admin: TestClient):
 def test_accounts_role_runs_operations(accounts: TestClient):
     """Accounts staff run admissions and fees end to end — they must NOT be locked
     out of the operational pages just because they cannot configure fees."""
-    for path in ["/students", "/receipts", "/dashboard", "/reports/fee-status"]:
+    for path in ["/students", "/receipts", "/reports/collections", "/reports/fee-status"]:
         assert accounts.get(path).status_code == 200, path
 
 

@@ -110,7 +110,7 @@ def test_every_waiver_is_audited_with_its_amount(admin: TestClient, enrolled):
         },
     )
 
-    waived = [a for a in admin.get("/audit-log").json() if a["action"] == "fee_waived"]
+    waived = [a for a in admin.get("/audit-log").json()["items"] if a["action"] == "fee_waived"]
 
     assert len(waived) == 2
     assert sorted(a["amount"] for a in waived) == [5000, 50000]
@@ -122,7 +122,7 @@ def test_the_actor_comes_from_the_token_not_the_request(admin: TestClient, enrol
     caller told the audit log who they were. It now comes from the JWT."""
     admin.post(f"/students/{enrolled['id']}/dropout", json={"reason": "Left", "waivers": []})
 
-    entry = next(a for a in admin.get("/audit-log").json() if a["action"] == "dropout_initiated")
+    entry = next(a for a in admin.get("/audit-log").json()["items"] if a["action"] == "dropout_initiated")
 
     assert entry["actor_name"] == "Owner"
 
@@ -246,3 +246,231 @@ def test_the_dropout_records_a_status_history_entry(admin: TestClient, enrolled)
 
     assert entry["from_status"] == "active"
     assert entry["reason"] == "Family reasons"
+
+
+def _clear_the_dropout(admin: TestClient, enrolled: dict) -> None:
+    """Drop the student out and pay off everything so they land on
+    dropout_cleared — the only status readmission is allowed from."""
+    admin.post(
+        f"/students/{enrolled['id']}/dropout",
+        json={
+            "reason": "Left",
+            "waivers": [{"ledger_id": lid, "waive": True} for lid in enrolled["ledgers"].values()],
+        },
+    )
+    exit_fee = ledgers_of(admin, enrolled["id"])["dropout_processing"]["id"]
+    admin.post(
+        "/payments", json={"lines": [{"ledger_id": exit_fee, "amount_paid": 2000}], "mode": "cash"}
+    )
+    assert admin.get(f"/students/{enrolled['id']}").json()["student"]["status"] == "dropout_cleared"
+
+
+def test_readmitting_a_cleared_dropout_reactivates_them_in_a_new_batch_and_semester(admin: TestClient, enrolled, academics, reasons):
+    _clear_the_dropout(admin, enrolled)
+    new_batch = admin.post(
+        "/batches", json={"course_id": academics["course"]["id"], "start_year": 2026}
+    ).json()
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={"new_batch_id": new_batch["id"], "semester_number": 3, "reason_id": reasons["readmit"]},
+    )
+
+    assert res.status_code == 200, res.text
+    student = res.json()
+    assert student["status"] == "active"
+    assert student["batch_id"] == new_batch["id"]
+    assert student["current_semester"] == 3
+    assert student["roll_no"] is None  # reset — a fresh one is minted for the new batch
+
+
+def test_readmitting_a_dropout_still_owing_money_is_rejected(admin: TestClient, enrolled, academics, reasons):
+    admin.post(f"/students/{enrolled['id']}/dropout", json={"reason": "Left", "waivers": []})
+    assert (
+        admin.get(f"/students/{enrolled['id']}").json()["student"]["status"]
+        == "dropout_pending_dues"
+    )
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={"new_batch_id": academics["batch"]["id"], "semester_number": 1, "reason_id": reasons["readmit"]},
+    )
+
+    assert res.status_code == 400
+
+
+def test_readmission_must_stay_within_the_original_course(admin: TestClient, enrolled, academics, reasons):
+    _clear_the_dropout(admin, enrolled)
+
+    other_course = admin.post(
+        "/courses",
+        json={
+            "dept_id": academics["dept"]["id"],
+            "code": "BT-ECE",
+            "name": "B.Tech ECE",
+            "level": "UG",
+            "duration_years": 4,
+        },
+    ).json()
+    other_batch = admin.post(
+        "/batches", json={"course_id": other_course["id"], "start_year": 2026}
+    ).json()
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={"new_batch_id": other_batch["id"], "semester_number": 1, "reason_id": reasons["readmit"]},
+    )
+
+    assert res.status_code == 400
+
+
+def test_readmission_rejects_a_semester_beyond_the_course(admin: TestClient, enrolled, academics, reasons):
+    _clear_the_dropout(admin, enrolled)
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={"new_batch_id": academics["batch"]["id"], "semester_number": 9, "reason_id": reasons["readmit"]},
+    )
+
+    assert res.status_code == 400
+
+
+def test_readmission_accrues_the_target_semesters_fees(admin: TestClient, enrolled, academics, reasons):
+    _clear_the_dropout(admin, enrolled)
+
+    admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={
+            "new_batch_id": academics["batch"]["id"],
+            "semester_number": 2,
+            "reason_id": reasons["readmit"],
+        },
+    )
+
+    ledgers = ledgers_of(admin, enrolled["id"])
+    assert "tuition" in ledgers  # sem-2 tuition line accrued
+    sem2_tuition = [
+        l
+        for l in admin.get(f"/students/{enrolled['id']}").json()["ledgers"]
+        if l["fee_type"] == "tuition" and l["semester_number"] == 2
+    ]
+    assert len(sem2_tuition) == 1
+    assert sem2_tuition[0]["amount_due"] == 45000
+
+
+def test_readmission_is_audited(admin: TestClient, enrolled, academics, reasons):
+    _clear_the_dropout(admin, enrolled)
+
+    admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={
+            "new_batch_id": academics["batch"]["id"],
+            "semester_number": 2,
+            "reason_id": reasons["readmit"],
+        },
+    )
+
+    entry = next(a for a in admin.get("/audit-log").json()["items"] if a["action"] == "readmitted")
+    assert entry["student_id"] == enrolled["id"]
+
+
+def test_the_admission_fee_is_charged_into_semester_one(admin: TestClient, enrolled):
+    """No semester-less 'one-time' lines: admission sits in Sem 1."""
+    assert ledgers_of(admin, enrolled["id"])["admission"]["semester_number"] == 1
+
+
+def test_the_dropout_processing_fee_lands_on_the_current_semester(
+    admin: TestClient, enrolled
+):
+    """The exit fee follows the semester the student leaves from — promote a
+    paid-up student to Sem 2 first, so a default of 1 would show."""
+    lines = [
+        {"ledger_id": l["id"], "amount_paid": l["balance"]}
+        for l in ledgers_of(admin, enrolled["id"]).values()
+    ]
+    assert admin.post("/payments", json={"lines": lines, "mode": "cash"}).status_code == 201
+    res = admin.post("/students/advance", json={"student_ids": [enrolled["id"]]})
+    assert res.json()["promoted"] == 1
+
+    admin.post(f"/students/{enrolled['id']}/dropout", json={"reason": "Left", "waivers": []})
+
+    assert ledgers_of(admin, enrolled["id"])["dropout_processing"]["semester_number"] == 2
+
+
+def test_returning_into_a_semester_the_dropout_waived_charges_it_again(
+    admin: TestClient, enrolled, academics, reasons
+):
+    """The dropout waived Sem-1 tuition down to what had been paid (nothing), so a
+    plain "skip fee types that already have a line" would readmit the student into
+    Sem 1 for free. They must owe the new batch's price."""
+    waivers = [{"ledger_id": lid, "waive": True} for lid in enrolled["ledgers"].values()]
+    admin.post(f"/students/{enrolled['id']}/dropout", json={"reason": "Left", "waivers": waivers})
+    exit_fee = ledgers_of(admin, enrolled["id"])["dropout_processing"]["id"]
+    admin.post(
+        "/payments", json={"lines": [{"ledger_id": exit_fee, "amount_paid": 2000}], "mode": "cash"}
+    )
+    new_batch = admin.post(
+        "/batches", json={"course_id": academics["course"]["id"], "start_year": 2027}
+    ).json()
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={
+            "new_batch_id": new_batch["id"], "semester_number": 1,
+            "reason_id": reasons["readmit"], "note": "Back after three years",
+        },
+    )
+
+    assert res.status_code == 200, res.text
+    ledgers = ledgers_of(admin, enrolled["id"])
+    assert ledgers["tuition"]["balance"] == 45000  # the course-wide price, not the old batch's 50,000
+    assert ledgers["lab"]["balance"] == 5000
+    entry = next(a for a in admin.get("/audit-log").json()["items"] if a["action"] == "readmitted"
+                 and a["student_id"] == enrolled["id"] and "Rejoining" in a["detail"])
+    assert "Back after three years" in entry["detail"]
+
+
+def test_readmission_counts_what_was_already_paid_in_that_semester(
+    admin: TestClient, enrolled, academics, reasons
+):
+    """Half the tuition was paid before leaving; on return the line is raised to
+    the new price, and the payment counts toward it."""
+    tuition = enrolled["ledgers"]["tuition"]
+    admin.post(
+        "/payments", json={"lines": [{"ledger_id": tuition, "amount_paid": 20000}], "mode": "cash"}
+    )
+    waivers = [{"ledger_id": lid, "waive": True} for lid in enrolled["ledgers"].values()]
+    admin.post(f"/students/{enrolled['id']}/dropout", json={"reason": "Left", "waivers": waivers})
+    exit_fee = ledgers_of(admin, enrolled["id"])["dropout_processing"]["id"]
+    admin.post(
+        "/payments", json={"lines": [{"ledger_id": exit_fee, "amount_paid": 2000}], "mode": "cash"}
+    )
+
+    admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={
+            "new_batch_id": academics["batch"]["id"], "semester_number": 1,
+            "reason_id": reasons["readmit"],
+        },
+    )
+
+    line = ledgers_of(admin, enrolled["id"])["tuition"]
+    assert line["amount_due"] == 50000  # this batch's override price
+    assert line["amount_paid"] == 20000
+    assert line["balance"] == 30000
+
+
+def test_a_readmission_reason_must_be_a_readmit_reason(
+    admin: TestClient, enrolled, academics, reasons
+):
+    _clear_the_dropout(admin, enrolled)
+
+    res = admin.post(
+        f"/students/{enrolled['id']}/readmit",
+        json={
+            "new_batch_id": academics["batch"]["id"], "semester_number": 1,
+            "reason_id": reasons["transfer"],
+        },
+    )
+
+    assert res.status_code == 400

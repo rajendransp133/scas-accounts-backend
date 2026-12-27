@@ -1,7 +1,7 @@
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, PlainSerializer
+from pydantic import BaseModel, ConfigDict, Field, PlainSerializer
 
 # Money crosses the wire as a JSON *number*, not a string. Pydantic serialises a
 # bare Decimal to a string, which would reach the frontend's <Money> component as
@@ -35,13 +35,51 @@ AuditAction = Literal[
     "promoted",
     "graduated",
     "dropout_initiated",
+    "readmitted",
     "fee_waived",
     "fee_receipt_cancelled",
     "misc_receipt_cancelled",
     "concession_granted",
     "roll_numbers_generated",
+    "college_fee_applied",
+    "cancellation_requested",
+    "cancellation_rejected",
+    "misc_fee_assigned",
+    "misc_assignment_cancelled",
 ]
 
 
 class ORMModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+
+
+T = TypeVar("T")
+
+
+class Page(BaseModel, Generic[T]):
+    """The one list envelope: every list endpoint returns this, so the frontend
+    has exactly one pagination contract to speak."""
+
+    items: list[T]
+    total: int  # matching rows/groups across ALL pages, not just this one
+    page: int
+    page_size: int
+
+
+class PageParams(BaseModel):
+    """Uniform pagination query params (`Annotated[PageParams, Depends()]` in a
+    router). Lookup callers (the frontend's masters dropdowns) pass
+    `page_size=1000` explicitly to fetch a whole small table in one request —
+    the cap exists so no client can ask for the full 5,000-student list again."""
+
+    page: int = Field(1, ge=1)
+    page_size: int = Field(50, ge=1, le=1000)
+
+    @property
+    def offset(self) -> int:
+        return (self.page - 1) * self.page_size
+
+
+def page_of(items: list, total: int, pp: PageParams) -> dict:
+    """Shape a service result into the `Page[T]` envelope."""
+    return {"items": items, "total": total, "page": pp.page, "page_size": pp.page_size}

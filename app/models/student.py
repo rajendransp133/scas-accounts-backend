@@ -1,6 +1,6 @@
 from datetime import date
 
-from sqlalchemy import CheckConstraint, Date, ForeignKey, Integer, String, Text
+from sqlalchemy import CheckConstraint, Date, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
@@ -14,6 +14,15 @@ class Student(Base):
         CheckConstraint(f"status IN ({sql_in(STUDENT_STATUSES)})", name="ck_students_status"),
         CheckConstraint(f"gender IN ({sql_in(GENDERS)})", name="ck_students_gender"),
         CheckConstraint("current_semester > 0", name="ck_students_semester"),
+        # A cancelled admission releases its Aadhaar so the same person can be
+        # re-admitted; anyone else holding the number blocks (service pre-check
+        # in lifecycle gives the friendly message, this index catches races).
+        Index(
+            "uq_students_aadhaar",
+            "aadhaar_no",
+            unique=True,
+            postgresql_where=text("status <> 'admission_cancelled'"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=uid)
@@ -42,6 +51,13 @@ class Student(Base):
     address: Mapped[str] = mapped_column(Text, nullable=False)
     guardian_name: Mapped[str] = mapped_column(String(120), nullable=False)
     guardian_phone: Mapped[str] = mapped_column(String(32), nullable=False)
+
+    # Nullable only for students admitted before these fields existed — new
+    # admissions require both (see AdmitRequest).
+    aadhaar_no: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    ref_teacher_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("teachers.id"), nullable=True, index=True
+    )
 
 
 class StudentStatusHistory(Base):

@@ -174,7 +174,7 @@ def test_a_write_off_is_audited_with_its_amount(admin: TestClient, admit):
     student = admit()
     admin.post(f"/students/{student['id']}/cancel-admission", json={"reason": "Did not join"})
 
-    audit = admin.get("/audit-log").json()
+    audit = admin.get("/audit-log").json()["items"]
     waived = [a for a in audit if a["action"] == "fee_waived"]
 
     assert len(waived) == 1
@@ -254,7 +254,7 @@ def test_an_edit_is_audited_with_the_fields_that_changed(admin: TestClient, admi
     student = admit()
     admin.patch(f"/students/{student['id']}", json={"name": "Asha R.", "phone": "999"})
 
-    audit = admin.get("/audit-log").json()
+    audit = admin.get("/audit-log").json()["items"]
     entry = next(a for a in audit if a["action"] == "student_updated")
 
     assert "Name" in entry["detail"]
@@ -265,6 +265,6 @@ def test_an_unchanged_edit_writes_no_audit_entry(admin: TestClient, admit):
     student = admit()
     admin.patch(f"/students/{student['id']}", json={"name": student["name"]})
 
-    audit = admin.get("/audit-log").json()
+    audit = admin.get("/audit-log").json()["items"]
 
     assert [a for a in audit if a["action"] == "student_updated"] == []

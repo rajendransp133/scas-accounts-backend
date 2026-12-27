@@ -3,17 +3,6 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from app.schemas.common import Money
-from app.schemas.students import GroupedReceipt
-
-
-class Dashboard(BaseModel):
-    total_students: int
-    active_students: int
-    provisional_students: int
-    total_collected: Money
-    outstanding_dues: Money
-    dropouts_with_dues: int
-    recent_receipts: list[GroupedReceipt]
 
 
 class MonthPoint(BaseModel):
@@ -32,17 +21,26 @@ class DeptCollection(BaseModel):
     outstanding: Money
 
 
+class PaymentModeAmount(BaseModel):
+    mode: str  # "cash" | "upi"
+    amount: Money
+
+
 class Progress(BaseModel):
     total_students: int
     active_students: int
     total_collected: Money
     outstanding_dues: Money
+    # Outstanding with the dropout leg excluded — what is still collectible
+    # from students who are actually here.
+    outstanding_excl_dropouts: Money
     collection_rate: float  # percent of everything charged that has been collected
 
     monthly_collections: list[MonthPoint]
     fee_status_split: list[NamedCount]  # unpaid / partial / paid ledger-line counts
     by_department: list[DeptCollection]
     by_student_status: list[NamedCount]
+    payment_mode_split: list[PaymentModeAmount]  # all-time, fee + misc receipts
 
 
 class AuditLogRow(BaseModel):

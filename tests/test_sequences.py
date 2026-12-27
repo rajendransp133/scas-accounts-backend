@@ -41,6 +41,8 @@ def test_roll_numbers_are_scoped_per_batch(admin: TestClient, academics, admit):
             "address": "12 Anna Salai, Chennai",
             "guardian_name": "Mr. Rao",
             "guardian_phone": "9840098765",
+            "aadhaar_no": "912345678001",
+            "ref_teacher_id": academics["teacher"]["id"],
         },
     ).json()
     admin.post(f"/students/{b['id']}/confirm")

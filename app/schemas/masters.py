@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from app.schemas.common import CourseLevel, FeeType, Money, ORMModel, Role
@@ -46,6 +48,23 @@ class AcademicBatch(ORMModel):
     batch_name: str
     start_year: int
     end_year: int
+    # Server-computed on the list endpoint so the Academic Structure page never
+    # has to download the whole student table just to show per-batch counts.
+    student_count: int = 0
+
+
+class TeacherIn(BaseModel):
+    dept_id: str
+    name: str = Field(min_length=1, max_length=120)
+    phone: str = Field(min_length=1, max_length=32)
+
+
+class Teacher(ORMModel):
+    id: str
+    dept_id: str
+    name: str
+    phone: str
+    dept_name: str  # joined for display — every list and select shows it
 
 
 class FeeTypeIn(BaseModel):
@@ -64,6 +83,43 @@ class FeeTypeDef(ORMModel):
     label: str
     is_one_time: bool
     protected: bool
+    # False for the built-in `misc` type: it is assigned per student under
+    # Misc Assignments and can never carry a fee structure.
+    priceable: bool
+
+
+class MiscFeeTypeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=32, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=60)
+
+
+class MiscFeeTypeUpdate(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
+
+
+class MiscFeeTypeDef(ORMModel):
+    code: str
+    label: str
+
+
+ReasonKind = Literal["promotion_override", "transfer", "readmit"]
+
+
+class ReasonIn(BaseModel):
+    kind: ReasonKind
+    label: str = Field(min_length=1, max_length=120)
+
+
+class ReasonUpdate(BaseModel):
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    active: bool | None = None
+
+
+class ReasonDef(ORMModel):
+    id: str
+    kind: ReasonKind
+    label: str
+    active: bool
 
 
 class FeeStructureIn(BaseModel):
@@ -81,6 +137,35 @@ class FeeStructure(ORMModel):
     semester_number: int | None
     fee_type: FeeType
     amount: Money
+
+
+class FeeStructureBulkIn(BaseModel):
+    items: list[FeeStructureIn] = Field(min_length=1)
+
+
+class FeeStructureBulkResult(BaseModel):
+    created: int
+    updated: int
+
+
+class CollegeFeeApplyIn(BaseModel):
+    """Assign one per-semester fee across every course in one action.
+
+    `semester` targets one semester number in every course long enough to have
+    it; `all_semesters` covers each course's full ladder; `current_semesters`
+    targets exactly the (course, semester) pairs active students sit in today.
+    """
+
+    fee_type: FeeType
+    amount: Money = Field(ge=0)
+    scope: Literal["semester", "all_semesters", "current_semesters"]
+    semester_number: int | None = Field(default=None, gt=0)  # required for scope "semester"
+    charge_current_students: bool = True
+
+
+class CollegeFeeApplyResult(BaseModel):
+    structures_upserted: int
+    students_charged: int
 
 
 class UserIn(BaseModel):

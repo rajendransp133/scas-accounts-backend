@@ -1,7 +1,21 @@
 from datetime import UTC, datetime
+from itertools import count
 
 import pytest
 from fastapi.testclient import TestClient
+
+# Merge into a payment/misc-receipt payload whenever mode="upi" — both fields
+# are mandatory for that mode (services/payments.py).
+_UTR = count(1)
+
+
+def upi_fields() -> dict:
+    """A fresh UPI payload each call — the transaction ID is unique per receipt."""
+    return {
+        "upi_txn_time": datetime.now(UTC).isoformat(),
+        "upi_payee_name": "Ramesh Kumar",
+        "upi_txn_id": f"UTR{next(_UTR):09d}",
+    }
 
 
 @pytest.fixture
@@ -37,7 +51,8 @@ def test_payment_status_is_derived_not_stored(admin: TestClient, enrolled):
     assert row["balance"] == 30000
 
     admin.post(
-        "/payments", json={"lines": [{"ledger_id": tuition, "amount_paid": 30000}], "mode": "upi"}
+        "/payments",
+        json={"lines": [{"ledger_id": tuition, "amount_paid": 30000}], "mode": "upi", **upi_fields()},
     )
     row = status()
     assert row["payment_status"] == "paid"
@@ -89,6 +104,7 @@ def test_one_receipt_can_settle_several_lines_under_one_number(admin: TestClient
                 {"ledger_id": enrolled["ledgers"]["lab"], "amount_paid": 5000},
             ],
             "mode": "upi",
+            **upi_fields(),
         },
     ).json()
 
@@ -129,6 +145,119 @@ def test_overpaying_against_a_stale_balance_is_rejected(admin: TestClient, enrol
     )
 
     assert res.status_code == 400  # only 1,000 is left
+
+
+def test_upi_payments_require_txn_time_and_payee_name(admin: TestClient, enrolled):
+    admission = enrolled["ledgers"]["admission"]
+    base = {"lines": [{"ledger_id": admission, "amount_paid": 5000}], "mode": "upi"}
+
+    missing_both = admin.post("/payments", json=base)
+    assert missing_both.status_code == 400
+    assert "transaction ID, transaction time and payee name" in missing_both.json()["detail"]
+
+    missing_payee = admin.post(
+        "/payments", json={**base, "upi_txn_time": upi_fields()["upi_txn_time"]}
+    )
+    assert missing_payee.status_code == 400
+
+    missing_time = admin.post(
+        "/payments", json={**base, "upi_payee_name": "Ramesh Kumar"}
+    )
+    assert missing_time.status_code == 400
+
+    missing_id = admin.post(
+        "/payments",
+        json={**base, **{k: v for k, v in upi_fields().items() if k != "upi_txn_id"}},
+    )
+    assert missing_id.status_code == 400
+
+    ok = admin.post("/payments", json={**base, **upi_fields()})
+    assert ok.status_code == 201
+
+
+def test_a_upi_transaction_id_cannot_be_used_twice(admin: TestClient, enrolled):
+    """The reference is normalised (trimmed, upper-cased), unique across fee AND
+    misc receipts, and released when the receipt is cancelled."""
+    admission = enrolled["ledgers"]["admission"]
+    tuition = enrolled["ledgers"]["tuition"]
+    fields = {**upi_fields(), "upi_txn_id": "  utr123456  "}
+
+    first = admin.post(
+        "/payments",
+        json={"lines": [{"ledger_id": admission, "amount_paid": 1000}], "mode": "upi", **fields},
+    )
+    assert first.status_code == 201
+    assert first.json()["receipt"]["upi_txn_id"] == "UTR123456"
+
+    # Same reference, different casing, on another fee receipt.
+    dup_fee = admin.post(
+        "/payments",
+        json={
+            "lines": [{"ledger_id": tuition, "amount_paid": 1000}],
+            "mode": "upi",
+            **{**fields, "upi_txn_id": "utr123456"},
+        },
+    )
+    assert dup_fee.status_code == 409
+    assert first.json()["receipt_no"] in dup_fee.json()["detail"]
+
+    # ... and on a misc receipt.
+    dup_misc = admin.post(
+        "/misc-receipts",
+        json={
+            "student_id": enrolled["id"], "misc_fee_type_code": "fine",
+            "amount": 100, "mode": "upi", **fields,
+        },
+    )
+    assert dup_misc.status_code == 409
+
+    # A multi-line receipt shares one reference across its own lines — that is fine.
+    multi = admin.post(
+        "/payments",
+        json={
+            "lines": [
+                {"ledger_id": tuition, "amount_paid": 1000},
+                {"ledger_id": enrolled["ledgers"]["lab"], "amount_paid": 1000},
+            ],
+            "mode": "upi", **upi_fields(),
+        },
+    )
+    assert multi.status_code == 201
+
+    # Cancelling the receipt releases the reference for reuse.
+    cancel = admin.post(
+        f"/receipts/{first.json()['receipt_no']}/cancel", json={"reason": "wrong amount"}
+    )
+    assert cancel.status_code == 204
+    reuse = admin.post(
+        "/payments",
+        json={"lines": [{"ledger_id": tuition, "amount_paid": 1000}], "mode": "upi", **fields},
+    )
+    assert reuse.status_code == 201
+
+    # Cash payments never carry one.
+    cash = admin.post(
+        "/payments",
+        json={"lines": [{"ledger_id": tuition, "amount_paid": 500}], "mode": "cash", **fields},
+    )
+    assert cash.status_code == 201
+    assert cash.json()["receipt"]["upi_txn_id"] is None
+
+
+def test_upi_misc_receipts_require_txn_time_and_payee_name(admin: TestClient, enrolled):
+    base = {
+        "student_id": enrolled["id"],
+        "misc_fee_type_code": "fine",
+        "amount": 100,
+        "mode": "upi",
+    }
+
+    res = admin.post("/misc-receipts", json=base)
+    assert res.status_code == 400
+    assert "transaction time and payee name" in res.json()["detail"]
+
+    ok = admin.post("/misc-receipts", json={**base, **upi_fields()})
+    assert ok.status_code == 201
 
 
 def test_zero_and_negative_payments_are_rejected(admin: TestClient, enrolled):
@@ -229,7 +358,7 @@ def test_a_receipt_is_never_hard_deleted(admin: TestClient, enrolled):
     ).json()
     admin.post(f"/receipts/{paid['receipt_no']}/cancel", json={"reason": "Mistake"})
 
-    receipts = admin.get("/receipts").json()
+    receipts = admin.get("/receipts").json()["items"]
 
     assert len(receipts) == 1
     assert receipts[0]["status"] == "cancelled"
@@ -262,7 +391,9 @@ def test_cancellation_is_audited(admin: TestClient, enrolled):
     admin.post(f"/receipts/{paid['receipt_no']}/cancel", json={"reason": "Duplicate"})
 
     entry = next(
-        a for a in admin.get("/audit-log").json() if a["action"] == "fee_receipt_cancelled"
+        a
+        for a in admin.get("/audit-log").json()["items"]
+        if a["action"] == "fee_receipt_cancelled"
     )
     assert entry["amount"] == 5000
     assert entry["ref"] == paid["receipt_no"]
@@ -281,14 +412,17 @@ def test_the_receipt_document_matches_the_pdf_contract(admin: TestClient, enroll
                 {"ledger_id": enrolled["ledgers"]["lab"], "amount_paid": 5000},
             ],
             "mode": "upi",
+            **upi_fields(),
         },
     ).json()
 
     doc = admin.get(f"/receipts/{paid['receipt_no']}/document").json()
 
     assert doc.keys() >= {
-        "receiptNo", "date", "studentName", "rollNo", "course", "batch", "mode", "lines", "total", "cancelled",
+        "receiptNo", "date", "studentName", "rollNo", "course", "batch", "mode",
+        "upi_txn_time", "upi_payee_name", "lines", "total", "cancelled",
     }
+    assert doc["upi_payee_name"] == "Ramesh Kumar"
     assert doc["rollNo"] == "BT-CSE-2024-001"
     assert doc["total"] == 55000
     assert doc["cancelled"] is False
@@ -318,7 +452,7 @@ def test_a_concession_lowers_the_balance_and_is_audited(admin: TestClient, enrol
     assert line["balance"] == 0
     assert line["payment_status"] == "paid"
 
-    audit = admin.get("/audit-log").json()
+    audit = admin.get("/audit-log").json()["items"]
     granted = next(a for a in audit if a["action"] == "concession_granted")
     assert granted["amount"] == 5000
     assert granted["ref"] == tuition
@@ -362,7 +496,7 @@ def test_a_misc_receipt_is_excluded_from_the_students_due_and_paid(admin: TestCl
         "/misc-receipts",
         json={
             "student_id": enrolled["id"],
-            "fee_label": "Library fine",
+            "misc_fee_type_code": "library_fine",
             "amount": 250,
             "mode": "cash",
         },
@@ -378,7 +512,7 @@ def test_a_misc_receipt_is_excluded_from_the_students_due_and_paid(admin: TestCl
 def test_a_misc_receipt_still_counts_as_collection(admin: TestClient, enrolled):
     admin.post(
         "/misc-receipts",
-        json={"student_id": enrolled["id"], "fee_label": "ID reissue", "amount": 250, "mode": "cash"},
+        json={"student_id": enrolled["id"], "misc_fee_type_code": "id_reissue", "amount": 250, "mode": "cash"},
     )
 
     day_book = admin.get("/reports/collections").json()
@@ -398,7 +532,7 @@ def test_a_misc_receipt_concession_is_recorded_alongside_the_net_amount(
         "/misc-receipts",
         json={
             "student_id": enrolled["id"],
-            "fee_label": "ID reissue",
+            "misc_fee_type_code": "id_reissue",
             "amount": 200,
             "concession": 50,
             "mode": "cash",
@@ -410,7 +544,7 @@ def test_a_misc_receipt_concession_is_recorded_alongside_the_net_amount(
     assert body["amount"] == 200
     assert body["concession"] == 50
 
-    audit = admin.get("/audit-log").json()
+    audit = admin.get("/audit-log").json()["items"]
     granted = next(a for a in audit if a["action"] == "concession_granted")
     assert granted["amount"] == 50
 
@@ -422,7 +556,7 @@ def test_a_misc_receipt_concession_cannot_meet_or_exceed_the_charge(
         "/misc-receipts",
         json={
             "student_id": enrolled["id"],
-            "fee_label": "ID reissue",
+            "misc_fee_type_code": "id_reissue",
             "amount": 200,
             "concession": 200,
             "mode": "cash",
@@ -444,7 +578,7 @@ def test_misc_receipt_numbers_use_their_own_sequence(admin: TestClient, enrolled
     )
     res = admin.post(
         "/misc-receipts",
-        json={"student_id": enrolled["id"], "fee_label": "Fine", "amount": 100, "mode": "cash"},
+        json={"student_id": enrolled["id"], "misc_fee_type_code": "fine", "amount": 100, "mode": "cash"},
     ).json()
 
     year = datetime.now(UTC).year
@@ -454,7 +588,7 @@ def test_misc_receipt_numbers_use_their_own_sequence(admin: TestClient, enrolled
 def test_cancelling_a_misc_receipt_is_a_soft_cancel(admin: TestClient, enrolled):
     receipt = admin.post(
         "/misc-receipts",
-        json={"student_id": enrolled["id"], "fee_label": "Fine", "amount": 100, "mode": "cash"},
+        json={"student_id": enrolled["id"], "misc_fee_type_code": "fine", "amount": 100, "mode": "cash"},
     ).json()
 
     res = admin.post(f"/misc-receipts/{receipt['id']}/cancel", json={"reason": "Waived"})
@@ -462,4 +596,4 @@ def test_cancelling_a_misc_receipt_is_a_soft_cancel(admin: TestClient, enrolled)
     assert res.status_code == 200
     assert res.json()["status"] == "cancelled"
     assert admin.get("/reports/collections").json()["total"] == 0
-    assert len(admin.get("/misc-receipts").json()) == 1  # still there
+    assert len(admin.get("/misc-receipts").json()["items"]) == 1  # still there

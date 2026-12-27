@@ -1,9 +1,13 @@
 """Management commands.
 
-    uv run python -m app.cli seed     # create the initial owner login
+    uv run python -m app.cli seed                          # create the initial owner login
+    uv run python -m app.cli seed-demo --reset              # wipe + rebuild a 5,000-student demo dataset
+    uv run python -m app.cli seed-demo --reset --students N # override the student count (e.g. for a smoke test)
 
-Minimal by design: one admin account, no demo data. Departments, courses, batches
-and fee structures are built through the UI.
+`seed` is minimal by design: one admin account, no demo data. `seed-demo` is
+the opposite — every lifecycle and payment scenario the application supports,
+built through the real services so it can never drift from what the API
+itself would produce.
 """
 
 import sys
@@ -44,7 +48,24 @@ def seed() -> None:
         print("Change this password before going live.")
 
 
-COMMANDS = {"seed": seed}
+def seed_demo() -> None:
+    from app.seed.demo import TOTAL_STUDENTS_DEFAULT, seed_demo as run_seed_demo
+
+    args = sys.argv[2:]
+    reset = "--reset" in args
+    total_students = TOTAL_STUDENTS_DEFAULT
+    if "--students" in args:
+        total_students = int(args[args.index("--students") + 1])
+
+    if not reset:
+        print("Refusing to run without --reset: seed-demo truncates the database first.")
+        print("Re-run as: python -m app.cli seed-demo --reset")
+        raise SystemExit(1)
+
+    run_seed_demo(reset=reset, total_students=total_students)
+
+
+COMMANDS = {"seed": seed, "seed-demo": seed_demo}
 
 if __name__ == "__main__":
     name = sys.argv[1] if len(sys.argv) > 1 else ""

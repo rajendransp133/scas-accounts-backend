@@ -25,6 +25,26 @@ uv run uvicorn app.main:app --reload
 
 API docs: <http://localhost:8000/docs>
 
+### Demo dataset
+
+`seed` is intentionally minimal — one admin login, nothing else. For a full
+dataset to develop or demo against, `seed-demo` wipes the database and rebuilds
+6 departments, 30 courses (UG/PG/B.Ed/NCVERT), 6 intake-year batches per course
+and 5,000 students spread across every lifecycle and payment scenario the app
+supports — provisional admissions, cancellations, active students at every
+payment state, graduates (paid and with dues), dropouts (pending and cleared),
+readmissions, cash/UPI payments, concessions and cancelled receipts:
+
+```bash
+uv run python -m app.cli seed-demo --reset
+uv run python -m app.cli seed-demo --reset --students 500   # a quicker subset for a smoke test
+```
+
+It writes through the same services the API routers use — nothing here
+bypasses a business rule — so it takes a few minutes to run. `--reset` is
+required; it truncates every operational table first (see `app/seed/demo.py`
+for the exact list) and is only meant for a dev database, never production.
+
 ## Tests
 
 ```bash
@@ -71,7 +91,8 @@ app/
   schemas/    Pydantic v2 — mirrors frontend/lib/types.ts
   services/   ALL business logic (sequences, fees, lifecycle, payments, queries)
   routers/    HTTP surface only — no rules live here
-  cli.py      `seed`
+  seed/       demo dataset builder for `seed-demo` (masters, students, name pools)
+  cli.py      `seed`, `seed-demo`
 alembic/      migrations (the view is created in the initial revision)
 tests/        89 tests, one per invariant
 ```

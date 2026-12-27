@@ -58,7 +58,9 @@ def test_only_active_students_are_promoted(admin: TestClient, admit):
 def test_promotion_is_audited(admin: TestClient, enrolled):
     admin.post("/students/promote", json={"student_ids": [enrolled]})
 
-    entry = next(a for a in admin.get("/audit-log").json() if a["action"] == "promoted")
+    entry = next(
+        a for a in admin.get("/audit-log").json()["items"] if a["action"] == "promoted"
+    )
 
     assert "Sem 1" in entry["detail"] and "Sem 2" in entry["detail"]
 

@@ -5,7 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.errors import register_error_handlers
-from app.routers import auth, dashboard, masters, receipts, reports, students
+from app.routers import (
+    auth,
+    cancellations,
+    dashboard,
+    masters,
+    misc_charges,
+    receipts,
+    reports,
+    students,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +41,8 @@ app.include_router(auth.router)
 app.include_router(masters.router)
 app.include_router(students.router)
 app.include_router(receipts.router)
+app.include_router(misc_charges.router)
+app.include_router(cancellations.router)
 app.include_router(reports.router)
 app.include_router(dashboard.router)
 

@@ -22,6 +22,16 @@ STUDENT_STATUSES = (
 
 GENDERS = ("male", "female", "other")
 
+# The dropout leg of STUDENT_STATUSES — reporting uses this to offer an
+# "outstanding excluding dropouts" figure alongside the everything-included
+# default (invariant #7: dropouts stay in reports; this is an *extra* cut,
+# not a replacement).
+DROPOUT_STATUSES = (
+    "dropout_initiated",
+    "dropout_cleared",
+    "dropout_pending_dues",
+)
+
 # Fee types used to be this closed tuple. They are now rows in `fee_types`
 # (a master table, editable under Masters), enforced by a foreign key from
 # `fee_structures.fee_type` / `ledgers.fee_type` rather than a CHECK. This is
@@ -38,7 +48,19 @@ DEFAULT_FEE_TYPES = (
     ("hostel", "Hostel", False, False),
     ("transport", "Transport", False, False),
     ("dropout_processing", "Dropout Processing", True, True),
+    ("misc", "Miscellaneous", True, True),
 )
+
+# The fee type every bulk-assigned misc charge lands on (`services/misc_charges.py`).
+# Protected like the lifecycle built-ins, and never allowed a fee structure: its
+# ledger lines point at a `misc_fee_assignments` row instead, so it can never
+# accrue on the semester ladder.
+MISC_CHARGE_FEE_TYPE = "misc"
+
+MISC_ASSIGNMENT_STATUSES = ("active", "cancelled")
+
+# The decisions that need a justification picked from an owner-defined list (`reasons`).
+REASON_KINDS = ("promotion_override", "transfer", "readmit")
 
 PAYMENT_MODES = ("cash", "upi")
 
@@ -52,12 +74,27 @@ AUDIT_ACTIONS = (
     "promoted",
     "graduated",
     "dropout_initiated",
+    "readmitted",
     "fee_waived",
     "fee_receipt_cancelled",
     "misc_receipt_cancelled",
     "concession_granted",
     "roll_numbers_generated",
+    "college_fee_applied",
+    "cancellation_requested",
+    "cancellation_rejected",
+    "misc_fee_assigned",
+    "misc_assignment_cancelled",
+    "promoted_with_dues",
+    "course_transferred",
+    "transfer_credit",
 )
+
+# The cancel-with-approval workflow: accounts staff request, the owner decides.
+# Approval needs no audit action of its own — approving runs the existing
+# cancel service, which already writes fee/misc_receipt_cancelled.
+CANCELLATION_KINDS = ("fee", "misc")
+CANCELLATION_STATUSES = ("pending", "approved", "rejected")
 
 # Statuses that `reconcile_dropout_status` must never touch. A graduate can still
 # owe money; without this guard, settling their leftover dues would silently

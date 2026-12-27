@@ -18,13 +18,27 @@ from app.models.enums import DEFAULT_FEE_TYPES
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 
+# Unlike `fee_types`, the app ships no built-in misc fee types (operators
+# define their own) — these are purely test fixtures, reseeded between tests.
+TEST_MISC_FEE_TYPES = (
+    ("fine", "Fine"),
+    ("library_fine", "Library fine"),
+    ("id_reissue", "ID reissue"),
+    ("id_card", "ID card"),
+)
+
 TABLES = (
     "audit_log",
+    "student_transfers",
+    "reasons",
+    "cancellation_requests",
     "receipts",
     "misc_receipts",
     "ledgers",
+    "misc_fee_assignments",
     "status_history",
     "students",
+    "teachers",
     "fee_structures",
     "batches",
     "courses",
@@ -32,6 +46,7 @@ TABLES = (
     "users",
     "counters",
     "fee_types",
+    "misc_fee_types",
 )
 
 
@@ -72,6 +87,11 @@ def clean_db(engine) -> None:
                     " VALUES (:code, :label, :is_one_time, :protected)"
                 ),
                 {"code": code, "label": label, "is_one_time": is_one_time, "protected": protected},
+            )
+        for code, label in TEST_MISC_FEE_TYPES:
+            conn.execute(
+                text("INSERT INTO misc_fee_types (code, label) VALUES (:code, :label)"),
+                {"code": code, "label": label},
             )
 
 
@@ -159,6 +179,10 @@ def academics(admin: TestClient) -> dict:
         "/batches",
         json={"course_id": course["id"], "start_year": 2024},
     ).json()
+    teacher = admin.post(
+        "/teachers",
+        json={"dept_id": dept["id"], "name": "Prof. Meena", "phone": "9000000001"},
+    ).json()
 
     def fee(fee_type: str, semester, amount, batch_id=None):
         res = admin.post(
@@ -181,14 +205,21 @@ def academics(admin: TestClient) -> dict:
     fee("lab", 1, 5000)
     fee("tuition", 2, 45000)
 
-    return {"dept": dept, "course": course, "batch": batch}
+    return {"dept": dept, "course": course, "batch": batch, "teacher": teacher}
 
 
 @pytest.fixture
 def admit(admin: TestClient, academics: dict):
-    """Admit a provisional student into the seeded batch."""
+    """Admit a provisional student into the seeded batch. Every call mints a
+    distinct Aadhaar unless one is passed in — admissions block duplicates."""
 
-    def _admit(name: str = "Asha Rao") -> dict:
+    counter = iter(range(1, 100_000))
+
+    def _admit(
+        name: str = "Asha Rao",
+        aadhaar_no: str | None = None,
+        ref_teacher_id: str | None = None,
+    ) -> dict:
         res = admin.post(
             "/admissions",
             json={
@@ -201,9 +232,46 @@ def admit(admin: TestClient, academics: dict):
                 "address": "12 Anna Salai, Chennai",
                 "guardian_name": "Mr. Rao",
                 "guardian_phone": "9840098765",
+                "aadhaar_no": aadhaar_no or f"9{next(counter):011d}",
+                "ref_teacher_id": ref_teacher_id or academics["teacher"]["id"],
             },
         )
         assert res.status_code == 201, res.text
         return res.json()
 
     return _admit
+
+
+@pytest.fixture
+def reasons(admin: TestClient) -> dict:
+    """One active reason of every kind, by kind → id. (The migration's seeded
+    defaults are truncated between tests, like every other table.)"""
+    ids = {}
+    for kind, label in (
+        ("promotion_override", "Fee extension granted"),
+        ("transfer", "Student request"),
+        ("readmit", "Rejoining"),
+    ):
+        res = admin.post("/reasons", json={"kind": kind, "label": label})
+        assert res.status_code == 201, res.text
+        ids[kind] = res.json()["id"]
+    return ids
+
+
+@pytest.fixture
+def clerk(admin: TestClient) -> dict:
+    """Auth headers for an accounts-role login, passed per request — the shared
+    client's admin/accounts fixtures would overwrite each other's headers."""
+    admin.post(
+        "/users",
+        json={
+            "username": "clerk",
+            "password": "pw12345",
+            "name": "Clerk",
+            "role": "accounts",
+            "active": True,
+        },
+    )
+    res = admin.post("/auth/login", json={"username": "clerk", "password": "pw12345"})
+    assert res.status_code == 200, res.text
+    return {"Authorization": f"Bearer {res.json()['token']}"}
